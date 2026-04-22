@@ -1,0 +1,109 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Personal PaaS VM (Git-push-to-deploy)
+
+Parameters:
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 KeyPair for SSH access
+
+Resources:
+  PaaSEC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: t3.micro
+      KeyName: !Ref KeyName
+      ImageId: ami-009d9173b44d0482b  # Ubuntu 24.04 LTS us-east-1 (Canonical)
+
+      SecurityGroupIds:
+        - !Ref InstanceSecurityGroup
+
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+
+          apt-get update -y
+          apt-get install -y docker.io git
+
+          systemctl start docker
+          systemctl enable docker
+
+          # Directories for app + logs
+          mkdir -p /home/ubuntu/app
+          mkdir -p /home/ubuntu/logs
+          chown -R ubuntu:ubuntu /home/ubuntu/app /home/ubuntu/logs
+
+          # Bare repo
+          sudo -u ubuntu git init --bare /home/ubuntu/app.git
+          sudo -u ubuntu git --git-dir=/home/ubuntu/app.git symbolic-ref HEAD refs/heads/main
+
+          # Create the deploy script 
+          cat << 'EOF' > /usr/local/bin/deploy.sh
+          #!/bin/bash
+          set -e
+
+          APP_DIR=/home/ubuntu/app
+          REPO_DIR=/home/ubuntu/app.git
+          LOG_FILE=/var/log/paas-deploy.log # Deployment logs
+          APP_LOG_FILE=/home/ubuntu/logs/app.log # App logs
+
+          exec >> $LOG_FILE 2>&1 # Replace the current shell and capture all the log output lines
+
+          echo "==== Deploy started at $(date) ===="
+
+          rm -rf $APP_DIR
+          mkdir -p $APP_DIR
+          chown ubuntu:ubuntu $APP_DIR
+
+          sudo -u ubuntu git --work-tree=$APP_DIR --git-dir=$REPO_DIR checkout -f main
+          cd $APP_DIR
+
+          docker build -t myapp .
+
+          docker stop myapp-container || true
+          docker rm myapp-container || true
+
+          pkill -f "docker logs -f myapp-container" || true
+
+          docker run -d -p 80:5000 --name myapp-container myapp
+
+          mkdir -p /home/ubuntu/logs
+          touch $APP_LOG_FILE
+          chown -R ubuntu:ubuntu /home/ubuntu/logs
+
+          docker logs -f myapp-container >> $APP_LOG_FILE 2>&1 &
+
+          echo "==== Deploy finished ===="
+          EOF
+
+          chmod +x /usr/local/bin/deploy.sh
+          echo "ubuntu ALL=(ALL) NOPASSWD: /usr/local/bin/deploy.sh" > /etc/sudoers.d/deploy
+          chmod 440 /etc/sudoers.d/deploy
+
+          # Git post-receive hook
+          cat << 'EOF' > /home/ubuntu/app.git/hooks/post-receive
+          #!/bin/bash
+          sudo /usr/local/bin/deploy.sh
+          EOF
+
+          chmod +x /home/ubuntu/app.git/hooks/post-receive
+          chown -R ubuntu:ubuntu /home/ubuntu/app.git
+
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow SSH and HTTP
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+Outputs:
+  PublicIP:
+    Value: !GetAtt PaaSEC2Instance.PublicIp
